@@ -100,5 +100,6 @@ let players: [Player] = try dbQueue.read { db in
 
 - <doc:DatabaseObservation>
 - <doc:FullTextSearch>
+- <doc:FullTextRecords>
 - <doc:JSON>
 - ``DatabasePublishers``
