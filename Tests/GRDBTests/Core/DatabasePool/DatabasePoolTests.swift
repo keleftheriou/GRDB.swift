@@ -455,4 +455,62 @@ class DatabasePoolTests: GRDBTestCase {
         try dbPool.close()
         dbPool.releaseMemory()
     }
+    
+    // Run with the Thread Sanitizer.
+    func testConcurrentAsyncReadAndClose() throws {
+        for _ in 0..<50 {
+            let dbPool = try makeDatabasePool()
+            let group = DispatchGroup()
+            for _ in 0..<4 {
+                DispatchQueue.global().async(group: group) {
+                    group.enter()
+                    dbPool.asyncRead { _ in group.leave() }
+                }
+            }
+            try dbPool.close()
+            group.wait()
+        }
+    }
+    
+    func testAsyncReadScheduledBeforeCloseDoesNotOpenConnectionAfterClose() throws {
+        struct OpeningError: Error { }
+        let failsOpening = Mutex(false)
+        let openedCount = Mutex(0)
+        dbConfiguration.prepareDatabase { _ in
+            if failsOpening.load() { throw OpeningError() }
+            openedCount.increment()
+        }
+        let dbPool = try makeDatabasePool()
+        
+        // Hold the queue where asynchronous reads wait for a connection:
+        // a read that can't open its connection is notified there.
+        failsOpening.store(true)
+        let holding = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        dbPool.asyncRead { _ in
+            holding.signal()
+            resume.wait()
+        }
+        holding.wait()
+        failsOpening.store(false)
+        
+        // This read is scheduled before close(), and runs after.
+        let result = Mutex<Result<Int?, Error>?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        dbPool.asyncRead { dbResult in
+            result.store(Result { try Int.fetchOne(dbResult.get(), sql: "SELECT 1") })
+            done.signal()
+        }
+        
+        let closeResult = Result { try dbPool.close() }
+        let openedCountAtClose = openedCount.load()
+        resume.signal()
+        done.wait()
+        
+        try closeResult.get()
+        XCTAssertEqual(openedCount.load(), openedCountAtClose)
+        XCTAssertThrowsError(try XCTUnwrap(result.load()).get()) { error in
+            XCTAssertEqual((error as? DatabaseError)?.resultCode, .SQLITE_MISUSE)
+        }
+    }
 }

@@ -294,5 +294,23 @@ final class DatabaseSnapshotPoolTests: GRDBTestCase {
         try dbPool.write(counter.increment)          // 2
         try XCTAssertEqual(snapshot.read(counter.value), 1)
     }
+    
+    // Run with the Thread Sanitizer.
+    func testConcurrentAsyncReadAndClose() throws {
+        let dbPool = try makeDatabasePool()
+        try dbPool.write { try $0.execute(sql: "CREATE TABLE t(a)") }
+        for _ in 0..<50 {
+            let snapshot = try dbPool.makeSnapshotPool()
+            let group = DispatchGroup()
+            for _ in 0..<4 {
+                DispatchQueue.global().async(group: group) {
+                    group.enter()
+                    snapshot.asyncRead { _ in group.leave() }
+                }
+            }
+            try snapshot.close()
+            group.wait()
+        }
+    }
 }
 #endif
