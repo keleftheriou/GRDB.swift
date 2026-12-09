@@ -88,7 +88,9 @@ public final class DatabaseSnapshotPool {
     
     /// The pool of reader connections.
     /// It is constant, until close() sets it to nil.
-    private var readerPool: Pool<SerializedDatabase>?
+    private let readerPoolMutex: Mutex<Pool<SerializedDatabase>?>
+    
+    private var readerPool: Pool<SerializedDatabase>? { readerPoolMutex.load() }
     
     /// The WAL snapshot
     private let walSnapshot: WALSnapshot
@@ -165,7 +167,7 @@ public final class DatabaseSnapshotPool {
         self.path = path
         self.walSnapshot = walSnapshot
         
-        readerPool = Pool(
+        readerPoolMutex = Mutex(Pool(
             maximumCount: configuration.maximumReaderCount,
             qos: configuration.readQoS,
             makeElement: { [configuration] index in
@@ -174,7 +176,7 @@ public final class DatabaseSnapshotPool {
                     configuration: configuration,
                     defaultLabel: "GRDB.DatabaseSnapshotPool",
                     purpose: "snapshot.\(index)")
-            })
+            }))
     }
     
     /// Creates a snapshot of the database.
@@ -221,7 +223,7 @@ public final class DatabaseSnapshotPool {
         self.path = path
         self.walSnapshot = walSnapshot
         
-        readerPool = Pool(
+        readerPoolMutex = Mutex(Pool(
             maximumCount: configuration.maximumReaderCount,
             qos: configuration.readQoS,
             makeElement: { [configuration] index in
@@ -230,7 +232,7 @@ public final class DatabaseSnapshotPool {
                     configuration: configuration,
                     defaultLabel: "GRDB.DatabaseSnapshotPool",
                     purpose: "snapshot.\(index)")
-            })
+            }))
     }
     
     private static func configure(_ configuration: Configuration) -> Configuration {
@@ -260,7 +262,7 @@ extension DatabaseSnapshotPool: @unchecked Sendable { }
 extension DatabaseSnapshotPool: DatabaseSnapshotReader {
     public func close() throws {
         try readerPool?.barrier {
-            defer { readerPool = nil }
+            defer { readerPoolMutex.store(nil) }
             
             try readerPool?.forEach { reader in
                 try reader.sync { try $0.close() }

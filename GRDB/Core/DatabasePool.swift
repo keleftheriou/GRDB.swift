@@ -9,7 +9,9 @@ public final class DatabasePool {
     
     /// The pool of reader connections.
     /// It is constant, until close() sets it to nil.
-    private var readerPool: Pool<SerializedDatabase>?
+    private let readerPoolMutex: Mutex<Pool<SerializedDatabase>?>
+    
+    private var readerPool: Pool<SerializedDatabase>? { readerPoolMutex.load() }
     
     let databaseSnapshotCountMutex = Mutex(0)
     
@@ -62,7 +64,7 @@ public final class DatabasePool {
         // an open transaction.
         readerConfiguration.allowsUnsafeTransactions = false
         
-        readerPool = Pool(
+        readerPoolMutex = Mutex(Pool(
             maximumCount: configuration.maximumReaderCount,
             qos: configuration.readQoS,
             makeElement: { [readerConfiguration] index in
@@ -71,7 +73,7 @@ public final class DatabasePool {
                     configuration: readerConfiguration,
                     defaultLabel: "GRDB.DatabasePool",
                     purpose: "reader.\(index)")
-            })
+            }))
         
         // Set up journal mode unless readonly
         if !configuration.readonly {
@@ -106,7 +108,7 @@ public final class DatabasePool {
         
         // Close reader connections before the writer connection.
         // Context: https://github.com/groue/GRDB.swift/issues/739
-        readerPool = nil
+        readerPoolMutex.store(nil)
     }
     
     /// Returns a Configuration suitable for readonly connections on a
@@ -280,7 +282,7 @@ extension DatabasePool: DatabaseReader {
             
             // OK writer is closed. Now close readers and
             // eventually prevent any future read access
-            defer { readerPool = nil }
+            defer { readerPoolMutex.store(nil) }
             
             try readerPool?.forEach { reader in
                 try reader.sync { try $0.close() }
