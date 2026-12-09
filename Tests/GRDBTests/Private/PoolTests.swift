@@ -268,4 +268,131 @@ class PoolTests: XCTestCase {
         XCTAssertEqual(second.element, 2)
         second.release(.reuse)
     }
+    
+    func testClose() throws {
+        struct ClosedError: Error, Equatable { }
+        final class Element: Sendable {
+            let value: Int
+            let onDeinit: @Sendable () -> Void
+            init(value: Int, onDeinit: @escaping @Sendable () -> Void) {
+                self.value = value
+                self.onDeinit = onDeinit
+            }
+            deinit {
+                onDeinit()
+            }
+        }
+        
+        let createdCount = Mutex(0)
+        let deinitCount = Mutex(0)
+        let pool = Pool<Element>(maximumCount: 2, makeElement: { _ in
+            Element(value: createdCount.increment()) {
+                deinitCount.increment()
+            }
+        })
+        
+        XCTAssertFalse(pool.isClosed)
+        
+        do {
+            let first = try pool.get()
+            XCTAssertEqual(first.element.value, 1)
+            first.release(.reuse)
+        }
+        XCTAssertEqual(deinitCount.load(), 0)
+        
+        pool.close(error: ClosedError())
+        XCTAssertTrue(pool.isClosed)
+        XCTAssertEqual(deinitCount.load(), 1)
+        
+        var elements: [Element] = []
+        pool.forEach { elements.append($0) }
+        XCTAssertTrue(elements.isEmpty)
+        
+        XCTAssertThrowsError(try pool.get()) { error in
+            XCTAssertEqual(error as? ClosedError, ClosedError())
+        }
+        XCTAssertEqual(createdCount.load(), 1)
+    }
+    
+    func testRemoveAllInsideMakeElementDoesNotDeadlock() throws {
+        let createdCount = Mutex(0)
+        let poolBox = Mutex<Pool<Int>?>(nil)
+        let pool = Pool<Int>(maximumCount: 1, makeElement: { _ in
+            let n = createdCount.increment()
+            if n == 1 {
+                // Re-entering removeAll() during makeElement must not deadlock,
+                // and must prevent this element from being reused afterwards.
+                poolBox.load()?.removeAll()
+            }
+            return n
+        })
+        poolBox.store(pool)
+        defer { poolBox.store(nil) }
+        
+        let first = try pool.get()
+        XCTAssertEqual(first.element, 1)
+        first.release(.reuse)
+        
+        // Element 1 was invalidated during creation, so a new element is created.
+        let second = try pool.get()
+        XCTAssertEqual(second.element, 2)
+        second.release(.reuse)
+    }
+    
+    func testBarrierCloseFailsWaitingCallers() throws {
+        struct ClosedError: Error, Equatable { }
+        
+        let createdCount = Mutex(0)
+        let pool = Pool<Int>(maximumCount: 1, makeElement: { _ in
+            createdCount.increment()
+        })
+        
+        let inBarrier = DispatchSemaphore(value: 0)
+        let resumeBarrier = DispatchSemaphore(value: 0)
+        let barrierDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            pool.barrier {
+                inBarrier.signal()
+                resumeBarrier.wait()
+                pool.close(error: ClosedError())
+            }
+            barrierDone.signal()
+        }
+        inBarrier.wait()
+        
+        let syncResult = Mutex<Result<Int, Error>?>(nil)
+        let syncDone = DispatchSemaphore(value: 0)
+        let syncStarted = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            syncStarted.signal()
+            syncResult.store(Result {
+                try pool.get { $0 }
+            })
+            syncDone.signal()
+        }
+        syncStarted.wait()
+        
+        let asyncResult = Mutex<Result<Int, Error>?>(nil)
+        let asyncDone = DispatchSemaphore(value: 0)
+        pool.asyncGet { result in
+            asyncResult.store(result.map { element, release in
+                release(.reuse)
+                return element
+            })
+            asyncDone.signal()
+        }
+        
+        resumeBarrier.signal()
+        barrierDone.wait()
+        syncDone.wait()
+        asyncDone.wait()
+        
+        XCTAssertEqual(createdCount.load(), 0)
+        XCTAssertThrowsError(try XCTUnwrap(syncResult.load()).get()) { error in
+            XCTAssertEqual(error as? ClosedError, ClosedError())
+        }
+        XCTAssertThrowsError(try XCTUnwrap(asyncResult.load()).get()) { error in
+            XCTAssertEqual(error as? ClosedError, ClosedError())
+        }
+    }
 }

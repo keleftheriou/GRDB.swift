@@ -54,6 +54,13 @@ final class Pool<T: Sendable>: Sendable {
         /// of elements in items, as some items are destroyed and other
         /// are created.
         var createdCount = 0
+        
+        /// Incremented by removeAll() so elements being created concurrently
+        /// are not appended for reuse after invalidation.
+        var generation = 0
+        
+        /// If non-nil, the pool is closed and no longer provides any element.
+        var closedError: (any Error)?
     }
     
     typealias ElementAndRelease = (element: T, release: @Sendable (PoolCompletion) -> Void)
@@ -97,16 +104,36 @@ final class Pool<T: Sendable>: Sendable {
             itemsSemaphore.wait()
             itemsGroup.enter()
             do {
-                let item = try contentLock.withLock { content -> Item in
+                var createdIndex = 0
+                var generation = 0
+                let existingItem = try contentLock.withLock { content -> Item? in
+                    if let closedError = content.closedError {
+                        throw closedError
+                    }
                     if let item = content.items.first(where: \.isAvailable) {
                         item.isAvailable = false
                         return item
-                    } else {
-                        content.createdCount += 1
-                        let element = try makeElement(content.createdCount)
-                        let item = Item(element: element, isAvailable: false)
-                        content.items.append(item)
-                        return item
+                    }
+                    content.createdCount += 1
+                    createdIndex = content.createdCount
+                    generation = content.generation
+                    return nil
+                }
+                let item: Item
+                if let existingItem {
+                    item = existingItem
+                } else {
+                    // Create element outside contentLock so makeElement cannot
+                    // deadlock if it re-enters the pool (e.g. via deinit).
+                    let element = try makeElement(createdIndex)
+                    item = Item(element: element, isAvailable: false)
+                    try contentLock.withLock { content in
+                        if let closedError = content.closedError {
+                            throw closedError
+                        }
+                        if content.generation == generation {
+                            content.items.append(item)
+                        }
                     }
                 }
                 return (element: item.element, release: { self.release(item, completion: $0) })
@@ -190,10 +217,28 @@ final class Pool<T: Sendable>: Sendable {
         }
     }
     
+    /// A boolean value indicating whether the pool is closed.
+    var isClosed: Bool {
+        contentLock.read { $0.closedError != nil }
+    }
+    
     /// Removes all elements from the pool.
     /// Currently used elements won't be reused.
     func removeAll() {
-        contentLock.withLock { $0.items.removeAll() }
+        contentLock.withLock { content in
+            content.generation += 1
+            content.items.removeAll()
+        }
+    }
+    
+    /// Removes all elements from the pool and prevents it from providing
+    /// any new element. Callers that are waiting for an element, or ask
+    /// for one later, fail with `error`.
+    func close(error: any Error) {
+        contentLock.withLock { content in
+            content.closedError = error
+            content.items.removeAll()
+        }
     }
     
     /// Blocks until no element is used, and runs the `barrier` function before

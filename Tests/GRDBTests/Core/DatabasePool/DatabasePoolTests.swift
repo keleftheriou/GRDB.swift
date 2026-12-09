@@ -455,4 +455,288 @@ class DatabasePoolTests: GRDBTestCase {
         try dbPool.close()
         dbPool.releaseMemory()
     }
+    
+    // Run with the Thread Sanitizer.
+    func testConcurrentReadsAndClose() throws {
+        for _ in 0..<20 {
+            let dbPool = try makeDatabasePool()
+            let started = DispatchSemaphore(value: 0)
+            let group = DispatchGroup()
+            for _ in 0..<2 {
+                DispatchQueue.global().async(group: group) {
+                    started.signal()
+                    // Read until the database is closed
+                    do {
+                        while true {
+                            try dbPool.read { _ in }
+                        }
+                    } catch DatabaseError.SQLITE_MISUSE {
+                    } catch {
+                        XCTFail("Unexpected error: \(error)")
+                    }
+                }
+            }
+            started.wait()
+            started.wait()
+            try dbPool.close()
+            group.wait()
+        }
+    }
+    
+    func testConcurrentAsyncAwaitReadsAndClose() async throws {
+        for _ in 0..<20 {
+            let dbPool = try makeDatabasePool()
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                let started = DispatchSemaphore(value: 0)
+                for _ in 0..<2 {
+                    group.addTask {
+                        started.signal()
+                        do {
+                            while true {
+                                try await dbPool.read { _ in }
+                            }
+                        } catch DatabaseError.SQLITE_MISUSE {
+                        }
+                    }
+                }
+                started.wait()
+                started.wait()
+                try dbPool.close()
+                try await group.waitForAll()
+            }
+        }
+    }
+    
+    func testAsyncReadScheduledBeforeCloseDoesNotOpenConnectionAfterClose() throws {
+        struct OpeningError: Error { }
+        let failsOpening = Mutex(false)
+        let openedCount = Mutex(0)
+        dbConfiguration.prepareDatabase { _ in
+            if failsOpening.load() { throw OpeningError() }
+            openedCount.increment()
+        }
+        let dbPool = try makeDatabasePool()
+        
+        // Hold the queue where asynchronous reads wait for a connection:
+        // a read that can't open its connection is notified there.
+        failsOpening.store(true)
+        let holding = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        dbPool.asyncRead { dbResult in
+            holding.signal()
+            switch dbResult {
+            case .success:
+                XCTFail("Expected OpeningError")
+            case .failure(let error):
+                XCTAssertTrue(error is OpeningError)
+                resume.wait()
+            }
+        }
+        holding.wait()
+        failsOpening.store(false)
+        
+        // This read is scheduled before close(), and runs after.
+        let result = Mutex<Result<Int?, Error>?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        dbPool.asyncRead { dbResult in
+            result.store(Result { try Int.fetchOne(dbResult.get(), sql: "SELECT 1") })
+            done.signal()
+        }
+        
+        let closeResult = Result { try dbPool.close() }
+        let openedCountAtClose = openedCount.load()
+        resume.signal()
+        done.wait()
+        
+        try closeResult.get()
+        XCTAssertEqual(openedCount.load(), openedCountAtClose)
+        XCTAssertThrowsError(try XCTUnwrap(result.load()).get()) { error in
+            XCTAssertEqual((error as? DatabaseError)?.resultCode, .SQLITE_MISUSE)
+        }
+    }
+    
+    func testAsyncReadAfterCloseIsAsynchronous() throws {
+        let dbPool = try makeDatabasePool()
+        try dbPool.close()
+        
+        let callerKey = DispatchSpecificKey<Bool>()
+        let callerQueue = DispatchQueue(label: "testAsyncReadAfterCloseIsAsynchronous")
+        callerQueue.setSpecific(key: callerKey, value: true)
+        
+        let ranOnCallerQueue = Mutex<Bool?>(nil)
+        let result = Mutex<Result<Void, Error>?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        callerQueue.sync {
+            dbPool.asyncRead { dbResult in
+                ranOnCallerQueue.store(DispatchQueue.getSpecific(key: callerKey) != nil)
+                result.store(dbResult.map { _ in })
+                done.signal()
+            }
+        }
+        done.wait()
+        
+        XCTAssertEqual(ranOnCallerQueue.load(), false)
+        XCTAssertThrowsError(try XCTUnwrap(result.load()).get()) { error in
+            XCTAssertEqual((error as? DatabaseError)?.resultCode, .SQLITE_MISUSE)
+        }
+    }
+    
+    func testAsyncBarrierWriteAfterCloseIsAsynchronous() throws {
+        let dbPool = try makeDatabasePool()
+        try dbPool.close()
+        
+        let callerKey = DispatchSpecificKey<Bool>()
+        let callerQueue = DispatchQueue(label: "testAsyncBarrierWriteAfterCloseIsAsynchronous")
+        callerQueue.setSpecific(key: callerKey, value: true)
+        
+        let ranOnCallerQueue = Mutex<Bool?>(nil)
+        let result = Mutex<Result<Void, Error>?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        callerQueue.sync {
+            dbPool.asyncBarrierWriteWithoutTransaction { dbResult in
+                ranOnCallerQueue.store(DispatchQueue.getSpecific(key: callerKey) != nil)
+                // Re-entering the pool from the failure callback must not deadlock.
+                do {
+                    try dbPool.close()
+                } catch {
+                    XCTFail("Unexpected error: \(error)")
+                }
+                do {
+                    try dbPool.read { _ in }
+                    XCTFail("Expected SQLITE_MISUSE")
+                } catch DatabaseError.SQLITE_MISUSE {
+                } catch {
+                    XCTFail("Unexpected error: \(error)")
+                }
+                result.store(dbResult.map { _ in })
+                done.signal()
+            }
+        }
+        done.wait()
+        
+        XCTAssertEqual(ranOnCallerQueue.load(), false)
+        XCTAssertThrowsError(try XCTUnwrap(result.load()).get()) { error in
+            XCTAssertEqual((error as? DatabaseError)?.resultCode, .SQLITE_MISUSE)
+        }
+    }
+    
+    func testBarrierWriteAfterCloseFails() throws {
+        let dbPool = try makeDatabasePool()
+        try dbPool.close()
+        
+        XCTAssertThrowsError(try dbPool.barrierWriteWithoutTransaction { _ in }) { error in
+            XCTAssertEqual((error as? DatabaseError)?.resultCode, .SQLITE_MISUSE)
+        }
+    }
+    
+    func testAsyncAwaitBarrierWriteAfterCloseFails() async throws {
+        let dbPool = try makeDatabasePool()
+        try dbPool.close()
+        
+        do {
+            try await dbPool.barrierWriteWithoutTransaction { _ in }
+            XCTFail("Expected SQLITE_MISUSE")
+        } catch DatabaseError.SQLITE_MISUSE {
+        }
+    }
+    
+    // Run with the Thread Sanitizer.
+    func testConcurrentBarrierWritesAndClose() throws {
+        for _ in 0..<20 {
+            let dbPool = try makeDatabasePool()
+            let started = DispatchSemaphore(value: 0)
+            let group = DispatchGroup()
+            for _ in 0..<2 {
+                DispatchQueue.global().async(group: group) {
+                    started.signal()
+                    do {
+                        while true {
+                            try dbPool.barrierWriteWithoutTransaction { db in
+                                try db.execute(sql: "SELECT 1")
+                            }
+                        }
+                    } catch DatabaseError.SQLITE_MISUSE {
+                    } catch {
+                        XCTFail("Unexpected error: \(error)")
+                    }
+                }
+            }
+            started.wait()
+            started.wait()
+            try dbPool.close()
+            group.wait()
+        }
+    }
+    
+    func testDeinitDuringReaderPrepareDoesNotDeadlock() throws {
+        let inReaderPrepare = DispatchSemaphore(value: 0)
+        let resumeReaderPrepare = DispatchSemaphore(value: 0)
+        dbConfiguration.prepareDatabase { db in
+            if db.configuration.readonly {
+                inReaderPrepare.signal()
+                resumeReaderPrepare.wait()
+            }
+        }
+        
+        let readDone = DispatchSemaphore(value: 0)
+        let readResult = Mutex<Result<Int?, Error>?>(nil)
+        var dbPool: DatabasePool? = try makeDatabasePool()
+        dbPool!.asyncRead { dbResult in
+            readResult.store(Result { try Int.fetchOne(dbResult.get(), sql: "SELECT 1") })
+            readDone.signal()
+        }
+        
+        inReaderPrepare.wait()
+        // Drop the last reference to DatabasePool while the reader is inside prepareDatabase.
+        dbPool = nil
+        resumeReaderPrepare.signal()
+        readDone.wait()
+        
+        XCTAssertEqual(try XCTUnwrap(readResult.load()).get(), 1)
+    }
+    
+    func testConcurrentCloseFailedDueToReader() throws {
+        for _ in 0..<10 {
+            let dbPool = try makeDatabasePool()
+            let statement = try dbPool.read { db in
+                try db.makeStatement(sql: "SELECT * FROM sqlite_master")
+            }
+            
+            withExtendedLifetime(statement) {
+                let inRead = DispatchSemaphore(value: 0)
+                let releaseRead = DispatchSemaphore(value: 0)
+                let readGroup = DispatchGroup()
+                DispatchQueue.global().async(group: readGroup) {
+                    try? dbPool.read { _ in
+                        inRead.signal()
+                        releaseRead.wait()
+                    }
+                }
+                inRead.wait()
+                
+                let closeErrors = Mutex<[Error]>([])
+                let closeGroup = DispatchGroup()
+                let closeStarted = DispatchSemaphore(value: 0)
+                for _ in 0..<2 {
+                    DispatchQueue.global().async(group: closeGroup) {
+                        closeStarted.signal()
+                        do {
+                            try dbPool.close()
+                        } catch {
+                            closeErrors.withLock { $0.append(error) }
+                        }
+                    }
+                }
+                closeStarted.wait()
+                closeStarted.wait()
+                releaseRead.signal()
+                closeGroup.wait()
+                readGroup.wait()
+                
+                let errors = closeErrors.load()
+                XCTAssertEqual(errors.count, 1)
+                XCTAssertEqual((errors.first as? DatabaseError)?.resultCode, .SQLITE_BUSY)
+            }
+        }
+    }
 }

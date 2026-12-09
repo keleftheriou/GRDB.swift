@@ -87,8 +87,7 @@ public final class DatabaseSnapshotPool {
     public let path: String
     
     /// The pool of reader connections.
-    /// It is constant, until close() sets it to nil.
-    private var readerPool: Pool<SerializedDatabase>?
+    private let readerPool: Pool<SerializedDatabase>
     
     /// The WAL snapshot
     private let walSnapshot: WALSnapshot
@@ -255,30 +254,30 @@ public final class DatabaseSnapshotPool {
     }
 }
 
-extension DatabaseSnapshotPool: @unchecked Sendable { }
+extension DatabaseSnapshotPool: Sendable { }
 
 extension DatabaseSnapshotPool: DatabaseSnapshotReader {
     public func close() throws {
-        try readerPool?.barrier {
-            defer { readerPool = nil }
+        try readerPool.barrier {
+            guard !readerPool.isClosed else { return }
             
-            try readerPool?.forEach { reader in
+            defer {
+                readerPool.close(error: DatabaseError.connectionIsClosed())
+            }
+            
+            try readerPool.forEach { reader in
                 try reader.sync { try $0.close() }
             }
         }
     }
     
     public func interrupt() {
-        readerPool?.forEach { $0.interrupt() }
+        readerPool.forEach { $0.interrupt() }
     }
     
     @_disfavoredOverload // SR-15150 Async overloading in protocol implementation fails
     public func read<T>(_ value: (Database) throws -> T) throws -> T {
         GRDBPrecondition(currentReader == nil, "Database methods are not reentrant.")
-        guard let readerPool else {
-            throw DatabaseError.connectionIsClosed()
-        }
-        
         let (reader, releaseReader) = try readerPool.get()
         var completion: PoolCompletion!
         defer {
@@ -299,10 +298,6 @@ extension DatabaseSnapshotPool: DatabaseSnapshotReader {
     public func read<T: Sendable>(
         _ value: @Sendable (Database) throws -> T
     ) async throws -> T {
-        guard let readerPool else {
-            throw DatabaseError.connectionIsClosed()
-        }
-        
         let (reader, releaseReader) = try await readerPool.get()
         var readerCompletion: PoolCompletion?
         defer {
@@ -321,11 +316,6 @@ extension DatabaseSnapshotPool: DatabaseSnapshotReader {
     public func asyncRead(
         _ value: @escaping @Sendable (Result<Database, Error>) -> Void
     ) {
-        guard let readerPool else {
-            value(.failure(DatabaseError.connectionIsClosed()))
-            return
-        }
-        
         readerPool.asyncGet { result in
             do {
                 let (reader, releaseReader) = try result.get()
@@ -377,10 +367,6 @@ extension DatabaseSnapshotPool: DatabaseSnapshotReader {
     /// if any.
     private var currentReader: SerializedDatabase? {
         if SchedulingWatchdog.current == nil {
-            return nil
-        }
-        
-        guard let readerPool else {
             return nil
         }
         

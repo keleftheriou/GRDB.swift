@@ -294,5 +294,144 @@ final class DatabaseSnapshotPoolTests: GRDBTestCase {
         try dbPool.write(counter.increment)          // 2
         try XCTAssertEqual(snapshot.read(counter.value), 1)
     }
+    
+    // Run with the Thread Sanitizer.
+    func testConcurrentReadsAndClose() throws {
+        let dbPool = try makeDatabasePool()
+        try dbPool.write { try $0.execute(sql: "CREATE TABLE t(a)") }
+        for _ in 0..<20 {
+            let snapshot = try dbPool.makeSnapshotPool()
+            let started = DispatchSemaphore(value: 0)
+            let group = DispatchGroup()
+            for _ in 0..<2 {
+                DispatchQueue.global().async(group: group) {
+                    started.signal()
+                    // Read until the snapshot is closed
+                    do {
+                        while true {
+                            try snapshot.read { _ in }
+                        }
+                    } catch DatabaseError.SQLITE_MISUSE {
+                    } catch {
+                        XCTFail("Unexpected error: \(error)")
+                    }
+                }
+            }
+            started.wait()
+            started.wait()
+            try snapshot.close()
+            group.wait()
+        }
+    }
+    
+    func testAsyncReadScheduledBeforeCloseDoesNotOpenConnectionAfterClose() throws {
+        struct OpeningError: Error { }
+        let failsOpening = Mutex(false)
+        let openedCount = Mutex(0)
+        dbConfiguration.prepareDatabase { _ in
+            if failsOpening.load() { throw OpeningError() }
+            openedCount.increment()
+        }
+        let dbPool = try makeDatabasePool()
+        try dbPool.write { try $0.execute(sql: "CREATE TABLE t(a)") }
+        let snapshot = try dbPool.makeSnapshotPool()
+        
+        // Hold the queue where asynchronous reads wait for a connection:
+        // a read that can't open its connection is notified there.
+        failsOpening.store(true)
+        let holding = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        snapshot.asyncRead { dbResult in
+            holding.signal()
+            switch dbResult {
+            case .success:
+                XCTFail("Expected OpeningError")
+            case .failure(let error):
+                XCTAssertTrue(error is OpeningError)
+                resume.wait()
+            }
+        }
+        holding.wait()
+        failsOpening.store(false)
+        
+        // This read is scheduled before close(), and runs after.
+        let result = Mutex<Result<Int?, Error>?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        snapshot.asyncRead { dbResult in
+            result.store(Result { try Int.fetchOne(dbResult.get(), sql: "SELECT 1") })
+            done.signal()
+        }
+        
+        let closeResult = Result { try snapshot.close() }
+        let openedCountAtClose = openedCount.load()
+        resume.signal()
+        done.wait()
+        
+        try closeResult.get()
+        XCTAssertEqual(openedCount.load(), openedCountAtClose)
+        XCTAssertThrowsError(try XCTUnwrap(result.load()).get()) { error in
+            XCTAssertEqual((error as? DatabaseError)?.resultCode, .SQLITE_MISUSE)
+        }
+    }
+    
+    func testAsyncReadAfterCloseIsAsynchronous() throws {
+        let dbPool = try makeDatabasePool()
+        try dbPool.write { try $0.execute(sql: "CREATE TABLE t(a)") }
+        let snapshot = try dbPool.makeSnapshotPool()
+        try snapshot.close()
+        
+        let callerKey = DispatchSpecificKey<Bool>()
+        let callerQueue = DispatchQueue(label: "testAsyncReadAfterCloseIsAsynchronous")
+        callerQueue.setSpecific(key: callerKey, value: true)
+        
+        let ranOnCallerQueue = Mutex<Bool?>(nil)
+        let result = Mutex<Result<Void, Error>?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        callerQueue.sync {
+            snapshot.asyncRead { dbResult in
+                ranOnCallerQueue.store(DispatchQueue.getSpecific(key: callerKey) != nil)
+                result.store(dbResult.map { _ in })
+                done.signal()
+            }
+        }
+        done.wait()
+        
+        XCTAssertEqual(ranOnCallerQueue.load(), false)
+        XCTAssertThrowsError(try XCTUnwrap(result.load()).get()) { error in
+            XCTAssertEqual((error as? DatabaseError)?.resultCode, .SQLITE_MISUSE)
+        }
+    }
+    
+    func testCloseFailedDueToUnfinalizedStatement() throws {
+        let dbPool = try makeDatabasePool()
+        try dbPool.write { try $0.execute(sql: "CREATE TABLE t(a)") }
+        let snapshot = try dbPool.makeSnapshotPool()
+        let statement = try snapshot.read { db in
+            try db.makeStatement(sql: "SELECT * FROM t")
+        }
+        
+        withExtendedLifetime(statement) {
+            do {
+                try snapshot.close()
+                XCTFail("Expected SQLITE_BUSY")
+            } catch DatabaseError.SQLITE_BUSY {
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+            // Subsequent close() is a no-op and reads fail with SQLITE_MISUSE.
+            do {
+                try snapshot.close()
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+            do {
+                try snapshot.read { _ in }
+                XCTFail("Expected SQLITE_MISUSE")
+            } catch DatabaseError.SQLITE_MISUSE {
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
 }
 #endif

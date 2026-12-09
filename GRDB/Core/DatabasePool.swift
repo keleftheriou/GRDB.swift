@@ -8,8 +8,7 @@ public final class DatabasePool {
     private let writer: SerializedDatabase
     
     /// The pool of reader connections.
-    /// It is constant, until close() sets it to nil.
-    private var readerPool: Pool<SerializedDatabase>?
+    private let readerPool: Pool<SerializedDatabase>
     
     let databaseSnapshotCountMutex = Mutex(0)
     
@@ -106,7 +105,7 @@ public final class DatabasePool {
         
         // Close reader connections before the writer connection.
         // Context: https://github.com/groue/GRDB.swift/issues/739
-        readerPool = nil
+        readerPool.removeAll()
     }
     
     /// Returns a Configuration suitable for readonly connections on a
@@ -142,7 +141,7 @@ public final class DatabasePool {
     }
 }
 
-// @unchecked because of readerPool and suspensionObservers
+// @unchecked because of suspensionObservers
 extension DatabasePool: @unchecked Sendable { }
 
 extension DatabasePool {
@@ -167,7 +166,7 @@ extension DatabasePool {
         
         if configuration.persistentReadOnlyConnections {
             // Keep existing readers
-            readerPool?.forEach { reader in
+            readerPool.forEach { reader in
                 reader.sync { $0.releaseMemory() }
             }
         } else {
@@ -179,8 +178,8 @@ extension DatabasePool {
             //
             // Without the barrier, connections would only close _eventually_ (after
             // their concurrent jobs have completed).
-            readerPool?.barrier {
-                readerPool?.removeAll()
+            readerPool.barrier {
+                readerPool.removeAll()
             }
         }
     }
@@ -198,13 +197,13 @@ extension DatabasePool {
     public func releaseMemoryEventually() {
         if configuration.persistentReadOnlyConnections {
             // Keep existing readers
-            readerPool?.forEach { reader in
+            readerPool.forEach { reader in
                 reader.async { $0.releaseMemory() }
             }
         } else {
             // Release readers memory by eventually closing all reader connections
             // (they will close after their current jobs have completed).
-            readerPool?.removeAll()
+            readerPool.removeAll()
         }
         
         // Release writer memory eventually.
@@ -266,7 +265,9 @@ extension DatabasePool {
 extension DatabasePool: DatabaseReader {
     
     public func close() throws {
-        try readerPool?.barrier {
+        try readerPool.barrier {
+            guard !readerPool.isClosed else { return }
+            
             // Close writer connection first. If we can't close it,
             // don't close readers.
             //
@@ -280,9 +281,11 @@ extension DatabasePool: DatabaseReader {
             
             // OK writer is closed. Now close readers and
             // eventually prevent any future read access
-            defer { readerPool = nil }
+            defer {
+                readerPool.close(error: DatabaseError.connectionIsClosed())
+            }
             
-            try readerPool?.forEach { reader in
+            try readerPool.forEach { reader in
                 try reader.sync { try $0.close() }
             }
         }
@@ -292,7 +295,7 @@ extension DatabasePool: DatabaseReader {
     
     public func interrupt() {
         writer.interrupt()
-        readerPool?.forEach { $0.interrupt() }
+        readerPool.forEach { $0.interrupt() }
     }
     
     // MARK: - Database Suspension
@@ -338,9 +341,6 @@ extension DatabasePool: DatabaseReader {
     @_disfavoredOverload // SR-15150 Async overloading in protocol implementation fails
     public func read<T>(_ value: (Database) throws -> T) throws -> T {
         GRDBPrecondition(currentReader == nil, "Database methods are not reentrant.")
-        guard let readerPool else {
-            throw DatabaseError.connectionIsClosed()
-        }
         return try readerPool.get { reader in
             try reader.sync { db in
                 try db.isolated {
@@ -354,11 +354,7 @@ extension DatabasePool: DatabaseReader {
     public func read<T: Sendable>(
         _ value: @Sendable (Database) throws -> T
     ) async throws -> T {
-        guard let readerPool else {
-            throw DatabaseError.connectionIsClosed()
-        }
-        
-        return try await readerPool.get { reader in
+        try await readerPool.get { reader in
             try await reader.execute { db in
                defer {
                    // Commit or rollback, but make sure we leave the read-only transaction
@@ -381,11 +377,6 @@ extension DatabasePool: DatabaseReader {
     public func asyncRead(
         _ value: @escaping @Sendable (Result<Database, Error>) -> Void
     ) {
-        guard let readerPool else {
-            value(.failure(DatabaseError.connectionIsClosed()))
-            return
-        }
-        
         readerPool.asyncGet { result in
             do {
                 let (reader, releaseReader) = try result.get()
@@ -420,9 +411,6 @@ extension DatabasePool: DatabaseReader {
     @_disfavoredOverload // SR-15150 Async overloading in protocol implementation fails
     public func unsafeRead<T>(_ value: (Database) throws -> T) throws -> T {
         GRDBPrecondition(currentReader == nil, "Database methods are not reentrant.")
-        guard let readerPool else {
-            throw DatabaseError.connectionIsClosed()
-        }
         return try readerPool.get { reader in
             try reader.sync { db in
                 try db.clearSchemaCacheIfNeeded()
@@ -434,11 +422,7 @@ extension DatabasePool: DatabaseReader {
     public func unsafeRead<T: Sendable>(
         _ value: @Sendable (Database) throws -> T
     ) async throws -> T {
-        guard let readerPool else {
-            throw DatabaseError.connectionIsClosed()
-        }
-        
-        return try await readerPool.get { reader in
+        try await readerPool.get { reader in
             try await reader.execute { db in
                 try db.clearSchemaCacheIfNeeded()
                 return try value(db)
@@ -449,11 +433,6 @@ extension DatabasePool: DatabaseReader {
     public func asyncUnsafeRead(
         _ value: @escaping @Sendable (Result<Database, Error>) -> Void
     ) {
-        guard let readerPool else {
-            value(.failure(DatabaseError.connectionIsClosed()))
-            return
-        }
-        
         readerPool.asyncGet { result in
             do {
                 let (reader, releaseReader) = try result.get()
@@ -481,9 +460,6 @@ extension DatabasePool: DatabaseReader {
         } else if writer.onValidQueue {
             return try writer.execute(value)
         } else {
-            guard let readerPool else {
-                throw DatabaseError.connectionIsClosed()
-            }
             return try readerPool.get { reader in
                 try reader.sync { db in
                     try db.clearSchemaCacheIfNeeded()
@@ -555,9 +531,6 @@ extension DatabasePool: DatabaseReader {
         let isolationSemaphore = DispatchSemaphore(value: 0)
         
         do {
-            guard let readerPool else {
-                throw DatabaseError.connectionIsClosed()
-            }
             let (reader, releaseReader) = try readerPool.get()
             reader.async { db in
                 defer {
@@ -653,17 +626,13 @@ extension DatabasePool: DatabaseReader {
     /// ``Configuration/persistentReadOnlyConnections`` configuration flag
     /// is set.
     public func invalidateReadOnlyConnections() {
-        readerPool?.removeAll()
+        readerPool.removeAll()
     }
     
     /// Returns a reader that can be used from the current dispatch queue,
     /// if any.
     private var currentReader: SerializedDatabase? {
         if SchedulingWatchdog.current == nil {
-            return nil
-        }
-        
-        guard let readerPool else {
             return nil
         }
         
@@ -691,10 +660,6 @@ extension DatabasePool: DatabaseReader {
 #if SQLITE_ENABLE_SNAPSHOT && !SQLITE_DISABLE_SNAPSHOT
     /// Returns a long-lived WAL snapshot transaction on a reader connection.
     func walSnapshotTransaction() throws -> WALSnapshotTransaction {
-        guard let readerPool else {
-            throw DatabaseError.connectionIsClosed()
-        }
-        
         let (reader, releaseReader) = try readerPool.get()
         return try WALSnapshotTransaction(onReader: reader, release: { isInsideTransaction in
             // Discard the connection if the transaction could not be
@@ -711,11 +676,6 @@ extension DatabasePool: DatabaseReader {
     func asyncWALSnapshotTransaction(
         _ completion: @escaping @Sendable (Result<WALSnapshotTransaction, Error>) -> Void
     ) {
-        guard let readerPool else {
-            completion(.failure(DatabaseError.connectionIsClosed()))
-            return
-        }
-        
         readerPool.asyncGet { result in
             completion(result.flatMap { reader, releaseReader in
                 Result {
@@ -797,21 +757,17 @@ extension DatabasePool: DatabaseWriter {
     
     @_disfavoredOverload // SR-15150 Async overloading in protocol implementation fails
     public func barrierWriteWithoutTransaction<T>(_ updates: (Database) throws -> T) throws -> T {
-        guard let readerPool else {
-            throw DatabaseError.connectionIsClosed()
-        }
-        return try readerPool.barrier {
-            try writer.sync(updates)
+        try readerPool.barrier {
+            if readerPool.isClosed {
+                throw DatabaseError.connectionIsClosed()
+            }
+            return try writer.sync(updates)
         }
     }
     
     public func barrierWriteWithoutTransaction<T: Sendable>(
         _ updates: @Sendable (Database) throws -> T
     ) async throws -> T {
-        guard let readerPool else {
-            throw DatabaseError.connectionIsClosed()
-        }
-        
         // Pool.barrier does not support async calls (yet?).
         // So we perform cancellation checks just as in
         // the async version of SerializedDatabase.execute().
@@ -820,6 +776,9 @@ extension DatabasePool: DatabaseWriter {
             try Task.checkCancellation()
             return try await readerPool.barrier {
                 try Task.checkCancellation()
+                if readerPool.isClosed {
+                    throw DatabaseError.connectionIsClosed()
+                }
                 return try writer.sync { db in
                     defer {
                         cancelMutex.store(nil)
@@ -838,11 +797,15 @@ extension DatabasePool: DatabaseWriter {
     public func asyncBarrierWriteWithoutTransaction(
         _ updates: @escaping @Sendable (Result<Database, Error>) -> Void
     ) {
-        guard let readerPool else {
-            updates(.failure(DatabaseError.connectionIsClosed()))
-            return
-        }
         readerPool.asyncBarrier {
+            if self.readerPool.isClosed {
+                // Deliver failure outside the barrier queue so the callback
+                // can safely call back into the pool (e.g. close() or read()).
+                DispatchQueue.global(qos: self.configuration.writeQoS.qosClass).async {
+                    updates(.failure(DatabaseError.connectionIsClosed()))
+                }
+                return
+            }
             self.writer.sync { updates(.success($0)) }
         }
     }
