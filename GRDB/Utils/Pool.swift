@@ -54,6 +54,9 @@ final class Pool<T: Sendable>: Sendable {
         /// of elements in items, as some items are destroyed and other
         /// are created.
         var createdCount = 0
+        
+        /// If true, the pool no longer provides any element.
+        var isClosed = false
     }
     
     typealias ElementAndRelease = (element: T, release: @Sendable (PoolCompletion) -> Void)
@@ -98,6 +101,9 @@ final class Pool<T: Sendable>: Sendable {
             itemsGroup.enter()
             do {
                 let item = try contentLock.withLock { content -> Item in
+                    if content.isClosed {
+                        throw DatabaseError.connectionIsClosed()
+                    }
                     if let item = content.items.first(where: \.isAvailable) {
                         item.isAvailable = false
                         return item
@@ -194,6 +200,12 @@ final class Pool<T: Sendable>: Sendable {
     /// Currently used elements won't be reused.
     func removeAll() {
         contentLock.withLock { $0.items.removeAll() }
+    }
+    
+    /// Prevents the pool from providing any element, even to callers that
+    /// are already waiting for one. They get an `SQLITE_MISUSE` error.
+    func close() {
+        contentLock.withLock { $0.isClosed = true }
     }
     
     /// Blocks until no element is used, and runs the `barrier` function before

@@ -261,10 +261,14 @@ extension DatabaseSnapshotPool: @unchecked Sendable { }
 
 extension DatabaseSnapshotPool: DatabaseSnapshotReader {
     public func close() throws {
-        try readerPool?.barrier {
-            defer { readerPoolMutex.store(nil) }
+        guard let readerPool else { return }
+        try readerPool.barrier {
+            defer {
+                readerPool.close()
+                readerPoolMutex.store(nil)
+            }
             
-            try readerPool?.forEach { reader in
+            try readerPool.forEach { reader in
                 try reader.sync { try $0.close() }
             }
         }

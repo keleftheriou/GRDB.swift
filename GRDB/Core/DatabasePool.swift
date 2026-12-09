@@ -268,7 +268,8 @@ extension DatabasePool {
 extension DatabasePool: DatabaseReader {
     
     public func close() throws {
-        try readerPool?.barrier {
+        guard let readerPool else { return }
+        try readerPool.barrier {
             // Close writer connection first. If we can't close it,
             // don't close readers.
             //
@@ -282,9 +283,12 @@ extension DatabasePool: DatabaseReader {
             
             // OK writer is closed. Now close readers and
             // eventually prevent any future read access
-            defer { readerPoolMutex.store(nil) }
+            defer {
+                readerPool.close()
+                readerPoolMutex.store(nil)
+            }
             
-            try readerPool?.forEach { reader in
+            try readerPool.forEach { reader in
                 try reader.sync { try $0.close() }
             }
         }

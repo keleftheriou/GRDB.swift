@@ -487,9 +487,12 @@ class DatabasePoolTests: GRDBTestCase {
         failsOpening.store(true)
         let holding = DispatchSemaphore(value: 0)
         let resume = DispatchSemaphore(value: 0)
-        dbPool.asyncRead { _ in
+        dbPool.asyncRead { dbResult in
             holding.signal()
-            resume.wait()
+            switch dbResult {
+            case .success: XCTFail("Expected Error")
+            case .failure: resume.wait()
+            }
         }
         holding.wait()
         failsOpening.store(false)
