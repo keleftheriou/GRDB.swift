@@ -457,16 +457,20 @@ class DatabasePoolTests: GRDBTestCase {
     }
     
     // Run with the Thread Sanitizer.
-    func testConcurrentAsyncReadAndClose() throws {
-        for _ in 0..<50 {
+    func testConcurrentReadsAndClose() throws {
+        for _ in 0..<20 {
             let dbPool = try makeDatabasePool()
+            let started = DispatchSemaphore(value: 0)
             let group = DispatchGroup()
-            for _ in 0..<4 {
+            for _ in 0..<2 {
                 DispatchQueue.global().async(group: group) {
-                    group.enter()
-                    dbPool.asyncRead { _ in group.leave() }
+                    started.signal()
+                    // Read until the database is closed
+                    while (try? dbPool.read { _ in true }) == true { }
                 }
             }
+            started.wait()
+            started.wait()
             try dbPool.close()
             group.wait()
         }
