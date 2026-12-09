@@ -476,6 +476,80 @@ class DatabasePoolTests: GRDBTestCase {
         }
     }
     
+    // A barrier is scheduled, then the write in progress spawns a concurrent
+    // read: the write completes, and the barrier runs after the read.
+    func testConcurrentReadSpawnedAfterBarrierIsScheduled() throws {
+        let dbPool = try makeDatabasePool()
+        let events = Mutex<[String]>([])
+        let done = expectation(description: "done")
+        done.expectedFulfillmentCount = 2
+        dbPool.asyncWriteWithoutTransaction { _ in
+            // Scheduled first: the pool's barrier queue serves it before
+            // any later request for a reader.
+            dbPool.asyncBarrierWriteWithoutTransaction { _ in
+                events.withLock { $0.append("barrier") }
+                done.fulfill()
+            }
+            dbPool.spawnConcurrentRead { dbResult in
+                events.withLock { $0.append("read start") }
+                if case .failure = dbResult { XCTFail("Expected success") }
+                // A write from a read is legal, and must not block either.
+                dbPool.writeWithoutTransaction { _ in }
+                events.withLock { $0.append("read end") }
+                done.fulfill()
+            }
+        }
+        guard XCTWaiter().wait(for: [done], timeout: 5) == .completed else { return XCTFail("Deadlock") }
+        XCTAssertEqual(events.load(), ["read start", "read end", "barrier"])
+    }
+    
+    func testCloseDuringWriteThatSpawnsConcurrentRead() throws {
+        for _ in 0..<50 {
+            let dbPool = try makeDatabasePool()
+            let inWrite = DispatchSemaphore(value: 0)
+            let done = expectation(description: "done")
+            done.expectedFulfillmentCount = 2
+            dbPool.asyncWriteWithoutTransaction { _ in
+                inWrite.signal()
+                // Give close() a chance to take the barrier.
+                for _ in 0..<1000 { sched_yield() }
+                dbPool.spawnConcurrentRead { _ in done.fulfill() }
+            }
+            inWrite.wait()
+            DispatchQueue.global().async {
+                if (try? dbPool.close()) == nil { XCTFail("Expected success") }
+                done.fulfill()
+            }
+            guard XCTWaiter().wait(for: [done], timeout: 5) == .completed else { return XCTFail("Deadlock") }
+            XCTAssertThrowsError(try dbPool.read { _ in }) { error in
+                XCTAssertEqual((error as? DatabaseError)?.resultCode, .SQLITE_MISUSE)
+            }
+        }
+    }
+    
+    // A read spawned while releaseMemory() waits must keep its connection.
+    func testReleaseMemoryDuringWritesThatSpawnConcurrentReads() throws {
+        dbConfiguration.maximumReaderCount = 1
+        let dbPool = try makeDatabasePool()
+        let done = expectation(description: "done")
+        done.expectedFulfillmentCount = 2
+        DispatchQueue.global().async {
+            for _ in 0..<1000 {
+                dbPool.writeWithoutTransaction { _ in
+                    dbPool.spawnConcurrentRead { _ in
+                        try? dbPool.unsafeReentrantRead { _ in }
+                    }
+                }
+            }
+            done.fulfill()
+        }
+        DispatchQueue.global().async {
+            for _ in 0..<1000 { dbPool.releaseMemory() }
+            done.fulfill()
+        }
+        guard XCTWaiter().wait(for: [done], timeout: 30) == .completed else { return XCTFail("Deadlock") }
+    }
+    
     func testAsyncReadScheduledBeforeCloseDoesNotOpenConnectionAfterClose() throws {
         struct OpeningError: Error { }
         let failsOpening = Mutex(false)

@@ -97,30 +97,39 @@ final class Pool<T: Sendable>: Sendable {
     /// Client must call release(), only once, after the element has been used.
     func get() throws -> ElementAndRelease {
         try barrierQueue.sync {
-            itemsSemaphore.wait()
-            itemsGroup.enter()
-            do {
-                let item = try contentLock.withLock { content -> Item in
-                    if content.isClosed {
-                        throw DatabaseError.connectionIsClosed()
-                    }
-                    if let item = content.items.first(where: \.isAvailable) {
-                        item.isAvailable = false
-                        return item
-                    } else {
-                        content.createdCount += 1
-                        let element = try makeElement(content.createdCount)
-                        let item = Item(element: element, isAvailable: false)
-                        content.items.append(item)
-                        return item
-                    }
+            try getIgnoringBarriers()
+        }
+    }
+    
+    /// Same as `get()`, but does not wait for barriers.
+    ///
+    /// For callers that hold a resource that barriers wait for after they
+    /// have found the pool idle: such barriers must check `isIdle` again
+    /// once they hold this resource.
+    func getIgnoringBarriers() throws -> ElementAndRelease {
+        itemsSemaphore.wait()
+        itemsGroup.enter()
+        do {
+            let item = try contentLock.withLock { content -> Item in
+                if content.isClosed {
+                    throw DatabaseError.connectionIsClosed()
                 }
-                return (element: item.element, release: { self.release(item, completion: $0) })
-            } catch {
-                itemsSemaphore.signal()
-                itemsGroup.leave()
-                throw error
+                if let item = content.items.first(where: \.isAvailable) {
+                    item.isAvailable = false
+                    return item
+                } else {
+                    content.createdCount += 1
+                    let element = try makeElement(content.createdCount)
+                    let item = Item(element: element, isAvailable: false)
+                    content.items.append(item)
+                    return item
+                }
             }
+            return (element: item.element, release: { self.release(item, completion: $0) })
+        } catch {
+            itemsSemaphore.signal()
+            itemsGroup.leave()
+            throw error
         }
     }
     
@@ -206,6 +215,16 @@ final class Pool<T: Sendable>: Sendable {
     /// are already waiting for one. They get an `SQLITE_MISUSE` error.
     func close() {
         contentLock.withLock { $0.isClosed = true }
+    }
+    
+    /// Whether no element is used.
+    var isIdle: Bool {
+        itemsGroup.wait(timeout: .now()) == .success
+    }
+    
+    /// Blocks until no element is used.
+    func waitUntilIdle() {
+        itemsGroup.wait()
     }
     
     /// Blocks until no element is used, and runs the `barrier` function before

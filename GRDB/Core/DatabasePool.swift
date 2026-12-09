@@ -13,6 +13,9 @@ public final class DatabasePool {
     
     private var readerPool: Pool<SerializedDatabase>? { readerPoolMutex.load() }
     
+    /// Whether the writer queue runs a barrier. Protected by the writer queue.
+    private var isInsideBarrier = false
+    
     let databaseSnapshotCountMutex = Mutex(0)
     
     /// If Database Suspension is enabled, this array contains the necessary `NotificationCenter` observers.
@@ -181,8 +184,10 @@ extension DatabasePool {
             //
             // Without the barrier, connections would only close _eventually_ (after
             // their concurrent jobs have completed).
-            readerPool?.barrier {
-                readerPool?.removeAll()
+            if let readerPool {
+                readerPool.barrier {
+                    barrierWriterSync(readerPool, beforeAttempt: { }) { _ in readerPool.removeAll() }
+                }
             }
         }
     }
@@ -279,18 +284,50 @@ extension DatabasePool: DatabaseReader {
             // Unfortunately, this introduces a regression for
             // https://github.com/groue/GRDB.swift/issues/739.
             // TODO: fix this regression.
-            try writer.sync { try $0.close() }
-            
-            // OK writer is closed. Now close readers and
-            // eventually prevent any future read access
-            defer {
+            try barrierWriterSync(readerPool, beforeAttempt: { }) { db in
+                try db.close()
+                
+                // OK writer is closed. Prevent any future read access.
                 readerPool.close()
-                readerPoolMutex.store(nil)
             }
+            
+            // Now close readers.
+            defer { readerPoolMutex.store(nil) }
             
             try readerPool.forEach { reader in
                 try reader.sync { try $0.close() }
             }
+        }
+    }
+    
+    /// Runs `body` in the writer queue, when no reader is used.
+    ///
+    /// Must be called from a barrier of `readerPool`.
+    ///
+    /// A write can acquire a reader regardless of barriers (see
+    /// `asyncConcurrentRead`). So a barrier must check that no reader is
+    /// used once it is in the writer queue. It must not wait for readers
+    /// there, because some are only released after they have accessed the
+    /// writer queue (see `ValueConcurrentObserver`, or a read that writes).
+    ///
+    /// - parameter beforeAttempt: Called before each wait for the
+    ///   writer queue.
+    private func barrierWriterSync<T>(
+        _ readerPool: Pool<SerializedDatabase>,
+        beforeAttempt: () throws -> Void,
+        _ body: (Database) throws -> T
+    ) rethrows -> T {
+        while true {
+            readerPool.waitUntilIdle()
+            try beforeAttempt()
+            let result = try writer.sync { db -> T? in
+                // No reader can be acquired until we leave the writer queue.
+                guard readerPool.isIdle else { return nil }
+                isInsideBarrier = true
+                defer { isInsideBarrier = false }
+                return try body(db)
+            }
+            if let result { return result }
         }
     }
     
@@ -555,6 +592,7 @@ extension DatabasePool: DatabaseReader {
                 transactions when needed).
                 """)
         }
+        GRDBPrecondition(!isInsideBarrier, "must not be called from a barrier write.")
         
         // The semaphore that blocks the writing dispatch queue until snapshot
         // isolation has been established:
@@ -564,7 +602,8 @@ extension DatabasePool: DatabaseReader {
             guard let readerPool else {
                 throw DatabaseError.connectionIsClosed()
             }
-            let (reader, releaseReader) = try readerPool.get()
+            // Barriers wait for the writer queue, where we are: don't wait for them.
+            let (reader, releaseReader) = try readerPool.getIgnoringBarriers()
             reader.async { db in
                 defer {
                     // Commit or rollback, but make sure we leave the read-only transaction
@@ -807,7 +846,7 @@ extension DatabasePool: DatabaseWriter {
             throw DatabaseError.connectionIsClosed()
         }
         return try readerPool.barrier {
-            try writer.sync(updates)
+            try barrierWriterSync(readerPool, beforeAttempt: { }, updates)
         }
     }
     
@@ -825,8 +864,7 @@ extension DatabasePool: DatabaseWriter {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await readerPool.barrier {
-                try Task.checkCancellation()
-                return try writer.sync { db in
+                return try barrierWriterSync(readerPool, beforeAttempt: Task.checkCancellation) { db in
                     defer {
                         cancelMutex.store(nil)
                         db.uncancel()
@@ -849,7 +887,7 @@ extension DatabasePool: DatabaseWriter {
             return
         }
         readerPool.asyncBarrier {
-            self.writer.sync { updates(.success($0)) }
+            self.barrierWriterSync(readerPool, beforeAttempt: { }) { updates(.success($0)) }
         }
     }
     
